@@ -1,3 +1,4 @@
+// Modified in vahpetr/radiance-ro to recognise the seven Hy4.1 T2 correction weights.
 /* hyv4flash -- Tencent Hy4-flash (`model_type: hy_v4_flash`, HYV4FlashForConditionalGeneration)
  * from its bf16 checkpoint: the text trunk's serving graph at 1, 2 or 4 ranks, and the weight
  * manifest and checkpoint name map rad-convert needs. docs/ARCHITECTURES.md describes the model and its traps.
@@ -613,6 +614,55 @@ static int drafter(RadBuilder* b, Model& m) {
             one.push_back({ "dfly.output.weight", "lm_head.weight", false, s.n_vocab, E, true, lc_vocab_row });
         if (m.df.lc_slots > 0)
             one.push_back({ "dfly.logit_correct_slot_scale", "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
+
+        // Hy4.1 T2 uses dfly.lc_* for all seven logit correction tensors. Prefer a
+        // complete canonical set (slot_scale is optional outside T2). A converter
+        // with no sources until map_copy below keeps writing canonical names.
+        constexpr char prefix[] = "dfly.logit_correct_";
+        auto correction = [&](const Entry& w) {
+            return std::strncmp(w.name, prefix, sizeof(prefix) - 1) == 0;
+        };
+        int canonical = 0, expected = 0;
+        for (const Entry& w : one) {
+            if (!correction(w)) continue;
+            ++expected;
+            RadEncoding e{};
+            const int rc = rad_weight_encoding(b, nm.f("%s", w.name), &e, nullptr, nullptr);
+            if (rc == RAD_OK) ++canonical;
+            else if (rc != RAD_E_NOTFOUND) return rc;
+        }
+        if (canonical != expected) {
+            int legacy = 0;
+            for (const Entry& w : one) {
+                if (!correction(w)) continue;
+                const char* tail = w.name + sizeof(prefix) - 1;
+                RadEncoding e{};
+                int64_t shape[RAD_MAX_RANK]{};
+                uint32_t rank = 0;
+                const int rc = rad_weight_encoding(b, nm.f("dfly.lc_%s", tail), &e, shape, &rank);
+                if (rc == RAD_E_NOTFOUND) continue;
+                if (rc != RAD_OK) return rc;
+                ++legacy;
+                RadEncoding want = rad_enc_plain(RAD_BF16);
+                if (!std::strcmp(tail, "gate.weight") || !std::strcmp(tail, "up.weight")) {
+                    want = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+                    rad_enc_copy_str(want.transform, "fwht128");
+                }
+                if (rank != (w.gain ? 1u : 2u) || shape[0] != w.rows ||
+                    (!w.gain && shape[1] != w.cols) || !rad_enc_equal(&e, &want))
+                    return RAD_E_FORMAT;
+            }
+            if (legacy) {
+                if (canonical || legacy != 7 || s.n_vocab != 120832 || E != 3072 ||
+                    m.df.lc_ff != 3072 || m.df.lc_rank != 128 || m.df.lc_slots != 7 ||
+                    !m.df.sample_from_anchor || !m.df.fuse012 || m.df.enable_hc)
+                    return RAD_E_FORMAT;
+                m.df.lc_prefix = "dfly.lc_";
+                for (Entry& w : one)
+                    if (correction(w))
+                        w.name = nm.ckpt("%s%s", m.df.lc_prefix, w.name + sizeof(prefix) - 1);
+            }
+        }
     }
     one.push_back({ "dfly.output_norm.weight", "final_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
     if (m.df.enable_conf) {
