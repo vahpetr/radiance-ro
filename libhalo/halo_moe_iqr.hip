@@ -137,9 +137,9 @@ __device__ __forceinline__ T* uniform(T* p) {
  * of each unit, and a value's masked hash dotted with its column's activation byte, repeated in
  * each byte, sums the hash's bytes and multiplies in one instruction (the GEMV of
  * r4d_gemm_iqr.hip). Nothing is packed, transposed through LDS or multiplied for token columns no
- * row owns: a unit costs its decode and one dot a value and row. A row's dot starts at 0x4B400000
- * less 126 times the lane's activation sum, so read as an f32 it is 12582912 plus the lane's sum
- * and one fma folds it; 12582912 times the factors leaves at the end. Returns lane l's share: row
+ * row owns: a unit costs its decode and one dot a value and row. Centre the hash bytes in the
+ * integer dot. Its magnitude is at most 4 * 126 * 128, exact in f32. Carrying a large bias across
+ * scales can leave a residual even for a zero lane. Returns lane l's share: row
  * m's sum over the wave of tile row red16_row(l), in v[m]. */
 constexpr uint32_t kDotRows = 2;
 template <class F, uint32_t KW, uint32_t NR>
@@ -152,14 +152,12 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
     const uint32_t A = ldg_dw(ab), Bc = ldg_dw(ab + 1);
-    float acc[NR][16], fsum[NR];
+    float acc[NR][16];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
-        fsum[m] = 0.0f;
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) acc[m][q] = 0.0f;
     }
-    uint32_t nflush = 0;
     /* A tile of one wave (KW 1) reads its units from its own offset round: at the tile pitch, a
      * power of two (Qwen4-35B-A3B's down: four 1 KiB units, 4 KiB a tile), every wave in flight
      * otherwise asks for the same offset and the reads camp on a few channels (a cold layer's
@@ -190,9 +188,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             for (uint32_t e = 0; e < 4; ++e)
                 xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
             s[m] = fb * xsr[m][kb >> ash];
-            fsum[m] += s[m];
-            b0[m] = kRbBias -
-                    __builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
+            b0[m] = -__builtin_amdgcn_sudot4(true, (int)xc[m], false, 0x7E7E7E7E, 0, false);
         }
         uint32_t cw[4][D::NW], mw[4][D::NW];
         D::columns(cur, cw);
@@ -212,28 +208,14 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             /* the stream's position q is tile row 15 - q */
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m)
-                acc[m][15u - q] = __builtin_fmaf(__int_as_float(d[m]), s[m], acc[m][15u - q]);
-        }
-        if (++nflush == kRbFlush) {
-#pragma unroll
-            for (uint32_t m = 0; m < NR; ++m) {
-#pragma unroll
-                for (uint32_t q = 0; q < 16; ++q)
-                    acc[m][q] = __builtin_fmaf(-kRbBiasF, fsum[m], acc[m][q]);
-                fsum[m] = 0.0f;
-            }
-            nflush = 0;
+                acc[m][15u - q] = __builtin_fmaf(float(d[m]), s[m], acc[m][15u - q]);
         }
         cur = nxt;
 #pragma unroll
         for (uint32_t m = 0; m < NR; ++m) xc[m] = xn[m];
     }
 #pragma unroll
-    for (uint32_t m = 0; m < NR; ++m) {
-#pragma unroll
-        for (uint32_t q = 0; q < 16; ++q) acc[m][q] = __builtin_fmaf(-kRbBiasF, fsum[m], acc[m][q]);
-        v[m] = red16(acc[m], lane);
-    }
+    for (uint32_t m = 0; m < NR; ++m) v[m] = red16(acc[m], lane);
 #pragma unroll
     for (uint32_t m = NR; m < kDotRows; ++m) v[m] = 0.0f;
 }
