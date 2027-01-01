@@ -9,6 +9,7 @@
  * hold the reader to it alone: change one only with the same deliberateness as changing a
  * wire format.
  */
+/* Modified in vahpetr/radiance-ro to verify integer array bounds and types. */
 #include "rad_test.h"
 
 #include "util/json.h"
@@ -397,6 +398,35 @@ TEST(json_parse_errors_and_bounds) {
     over = deep = false;
     CHECK(Json::parse_bounded(swarm, 1000, 64, &over, &deep).is_discarded());
     CHECK(over && !deep);
+}
+
+TEST(flat_integer_arrays_obey_the_same_node_and_depth_limits) {
+    for (int n : { 255, 256, 257, 1024 }) {
+        std::string a = "[";
+        for (int i = 3; i < n; ++i) a += "1,";
+        a += "-9223372036854775808,0,18446744073709551615]";
+        bool over = false, deep = false;
+        const Json j = Json::parse_bounded(a, n + 1, 1, &over, &deep);
+        REQUIRE(!over && !deep && j.size() == size_t(n));
+        CHECK_EQ(j.dump(), a);
+        CHECK(!j.at(n - 3).is_number_unsigned());
+        CHECK(j.at(n - 1).is_number_unsigned());
+
+        const std::string batch = "[" + a + ",0," + a + "]";
+        const int nodes = 2 * n + 4;
+        const Json nested = Json::parse_bounded(batch, nodes, 2, &over, &deep);
+        REQUIRE(!over && !deep && !nested.is_discarded());
+        CHECK_EQ(nested.dump(), batch);
+        Json::parse_bounded(batch, nodes - 1, 2, &over, &deep);
+        CHECK(over && !deep);
+        Json::parse_bounded(batch, nodes, 1, &over, &deep);
+        CHECK(!over && deep);
+        Json::parse_bounded(a, 1, 0, &over, &deep);
+        CHECK(over && !deep);
+
+        const std::string mixed = a.substr(0, a.size() - 1) + ",null,0.5,{}]";
+        CHECK_EQ(Json::parse(mixed).dump(), mixed);
+    }
 }
 
 TEST(json_parse_duplicate_keys_and_large_flat_objects) {

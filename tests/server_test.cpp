@@ -4,6 +4,7 @@
  * request; only the engine behind it is faked (server_fakes.h), which keeps cancellation and the
  * streaming wire format deterministic. No port is bound; transport_test.cpp covers the socket.
  */
+/* Modified in vahpetr/radiance-ro to verify ID prompt decoding and echo. */
 #include "server_fakes.h"
 #include "cpp-httplib/httplib.h"
 #include "rad_plugin.h"
@@ -204,6 +205,53 @@ TEST(oai_seeds_sampling_from_the_deployment_default) {
     CHECK_NEAR(r3.sp.temp, 0.7f, 1e-6);
     CHECK_EQ(r3.sp.top_k, 20);
     CHECK_NEAR(r3.sp.top_p, 0.95f, 1e-6);
+}
+
+TEST(only_served_openai_id_prompts_without_echo_skip_decoding) {
+    struct Count : FakeTokenizer {
+        mutable std::atomic<int> calls{0};
+        std::string decode(const std::vector<int32_t>& ids) const override {
+            ++calls;
+            return FakeTokenizer::decode(ids);
+        }
+    } tok;
+    Fixture f(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.tok = &tok; }});
+    f.sched.reply = "ok";
+    for (bool stream : { false, true }) for (bool echo : { false, true }) {
+        const json b = { {"prompt", {104, 105}}, {"stream", stream}, {"echo", echo} };
+        tok.calls = 0;
+        HttpResponse res = f.post("/v1/completions", b.dump());
+        REQUIRE_EQ(res.status, 200);
+        std::string text;
+        if (stream) {
+            int bad = 0;
+            for (const auto& data : sse_payloads(drain(res), &bad)) {
+                if (data == "[DONE]") continue;
+                const json choices = json::parse(data)["choices"];
+                if (!choices.empty()) text += choices[0]["text"].get<std::string>();
+            }
+            CHECK_EQ(bad, 0);
+        } else {
+            text = json::parse(res.body)["choices"][0]["text"].get<std::string>();
+        }
+        f.sched.join_all();
+        REQUIRE(!f.sched.seen.empty());
+        CHECK(f.sched.seen.back().prompt == (std::vector<int32_t>{ 104, 105 }));
+        CHECK_EQ(text, std::string(echo ? "hiok" : "ok"));
+        CHECK_EQ(tok.calls.load(), echo ? 1 : 0);
+    }
+
+    /* Native responses and the standalone parser expose the prompt even without echo. */
+    const std::string body = R"({"prompt":[104,105]})";
+    const json n = post_json(f, "/completion", body);
+    CHECK_EQ(n.value("prompt", ""), std::string("hi"));
+    OaiDeps d = f.odeps();
+    d.tok = &tok;
+    OaiRequest r;
+    ApiError e;
+    REQUIRE_EQ(parse_completion_request(body, d, f.limits(), &r, &e), RAD_OK);
+    REQUIRE_EQ(r.prompts.size(), 1u);
+    CHECK_EQ(r.prompts[0].text, std::string("hi"));
 }
 
 TEST(oai_parses_a_completion_prompt_in_every_shape) {

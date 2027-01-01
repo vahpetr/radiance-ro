@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to add the serving-only completion parser. */
 /* oai_priv.h -- internal JSON/session helpers shared by oai.cpp, oai_anthropic.cpp and
  * oai_responses.cpp. */
 #pragma once
@@ -87,6 +88,9 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
                             OaiRequest* out, ApiError* err);
 int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
                                   OaiRequest* out, ApiError* err, bool native = false);
+// Only Server::handle_completion can omit unused ID prompt text.
+int parse_served_completion(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                            OaiRequest* out, ApiError* err);
 int anthropic_to_chat_json(const json& b, const OaiLimits& lim, json* chat,
                            std::string* label, ApiError* err,
                            bool* context_management = nullptr);
