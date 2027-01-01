@@ -1,16 +1,25 @@
 # Radiance
 
+**Upstream Radiance (read-only)** · <https://git.stilldeadco.de/radiance/radiance-ro>
+
 **[vahpetr/radiance-ro](https://github.com/vahpetr/radiance-ro) is an independent community fork.**
 Deadcode and the [Radiance contributors](NOTICE) wrote the upstream inference server for AMD GPUs.
-We have preserved their Git history and tags through [v2.14.0](https://github.com/vahpetr/radiance-ro/tree/9de96b5faed138c869a36611e8f269d229454c4c).
-We review patches against `main` and have updated this README to document them.
+I’m grateful for their work. This fork preserves their Git history and tags through
+[v2.14.0](https://github.com/vahpetr/radiance-ro/tree/9de96b5faed138c869a36611e8f269d229454c4c).
 
-On 24 December 2026, [users reported difficulty accessing Codeberg](https://www.reddit.com/r/ROCm/comments/1ysq9bq/radiance_repo_taken_down/).
+I couldn’t find a way to report bugs or send fixes upstream. I opened this fork to keep the fixes
+available for others to test and to give people a place to [report problems](https://github.com/vahpetr/radiance-ro/issues)
+and [review patches](https://github.com/vahpetr/radiance-ro/pulls).
+I’d be glad to submit these patches upstream if there’s a preferred place to send them.
+
+On 24 December 2026, users reported difficulty accessing the project on Codeberg.
+See the discussions on [r/ROCm](https://www.reddit.com/r/ROCm/comments/1ysq9bq/radiance_repo_taken_down/)
+and [r/LocalLLaMA](https://www.reddit.com/r/LocalLLaMA/comments/1ysq4df/what_happened_to_radiance_codeberg_shows_a_404/).
 The project's [read-only copy](https://git.stilldeadco.de/radiance/radiance-ro) of
 [the original repository](https://codeberg.org/StillDeadcode/radiance) records a manual update on
 28 December to [`9de96b5f`](https://git.stilldeadco.de/radiance/radiance-ro/commit/9de96b5faed138c869a36611e8f269d229454c4c).
-The read-only copy has issues and pull requests disabled. We opened this GitHub fork so users can report
-problems, review patches and test them together. The `-ro` suffix reflects that source.
+The read-only copy has issues and pull requests disabled. The `-ro` suffix reflects that source.
+I’ve updated this README to document the changes in this fork.
 
 [Build this fork](#build-from-source) · [Changes and tests](#changes-and-tests) · [Contribute](#contribute)
 
