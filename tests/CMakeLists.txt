@@ -105,6 +105,14 @@ add_library(rad_legacy_toolparse STATIC $<TARGET_OBJECTS:rad_legacy_toolparse_ob
 target_link_libraries(rad_legacy_toolparse PUBLIC rad_core)
 target_include_directories(rad_legacy_toolparse PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/legacy)
 
+# Modified in vahpetr/radiance-ro: exercise the short IQR dot on CPU-only builds too.
+if(EXISTS "${CMAKE_SOURCE_DIR}/libhalo/halo_moe_iqr.hip")
+  add_executable(halo_moe_iqr_host halo_moe_iqr_host.cpp)
+  target_compile_options(halo_moe_iqr_host PRIVATE -ffp-contract=off -Wno-unknown-pragmas)
+  add_test(NAME halo_moe_iqr_host COMMAND halo_moe_iqr_host)
+  set_tests_properties(halo_moe_iqr_host PROPERTIES LABELS unit)
+endif()
+
 # relayout_parity_test and relayout_iqr_test check libr4d's host-only layout sources compiled once
 # in rad_test_r4d_host with -ffp-contract=off (grouped into rad_suite_r4d_host).
 add_executable(r3d_moe_iqr_host r3d_moe_iqr_host.cpp ../libr3d/r3dh_moe_iqr_layout.cpp)
