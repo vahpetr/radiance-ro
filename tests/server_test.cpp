@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to check failed chat encodings and safe prefix reuse. */
 /* tests/server_test.cpp -- the HTTP layer, driven in process.
  *
  * Router::dispatch is the call the transport makes, so every handler runs exactly as for a real
@@ -6560,6 +6561,59 @@ TEST(a_chat_prompt_gets_the_tokenizers_bos_once) {
     REQUIRE(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}]})", d, lim, &n,
                                &e) == RAD_OK);
     CHECK(n.prompts[0].tokens == text);
+}
+
+TEST(a_failed_chat_encoding_is_not_a_bos_only_prompt) {
+    struct Empty : FakeTokenizer {
+        std::vector<int32_t> encode(const std::string&, bool, bool) const override { return {}; }
+    } tok;
+    tok.add_bos = true;
+    Fixture f;
+    OaiDeps d = f.odeps();
+    d.tok = &tok;
+    OaiRequest r;
+    ApiError e;
+    CHECK_EQ(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}]})",
+                                d, f.limits(), &r, &e), RAD_E_INVAL);
+    CHECK(r.prompts.empty());
+}
+
+/* The bridge and probe share the vocabulary's segment cache. A second pass over the history
+ * would hit the just-cached run of 'h'. A cut inside raw text must still do that second pass. */
+TEST(chat_reuses_history_only_at_a_proven_tokenizer_boundary) {
+    for (bool special : { false, true }) for (bool written_bos : { false, true }) {
+        VocabBuild b;
+        b.tokens = { "h", "<user>", "<bos>", "<", "a", "s", "i", "t", "n", ">" };
+        b.types.assign(b.tokens.size(), RAD_TT_NORMAL);
+        b.types[1] = b.types[2] = RAD_TT_CONTROL;
+        if (special) {
+            b.tokens.push_back("<assistant>");
+            b.types.push_back(RAD_TT_CONTROL);
+        }
+        b.bos = written_bos ? 1 : 2;
+        b.add_bos = true;
+        auto vocab = std::make_shared<Vocab>();
+        REQUIRE_EQ(vocab->load(std::move(b)), RAD_OK);
+        TokenizerBridge bridge(vocab);
+        Tokenizer probe;
+        REQUIRE_EQ(probe.init(vocab), RAD_OK);
+        Fixture f;
+        f.tmpl.reports_generation_prompt = true;
+        OaiDeps d = f.odeps();
+        d.tok = &bridge;
+        const std::string run(Tokenizer::kSegmentCacheMin, 'h');
+        const std::string body = R"({"messages":[{"role":"user","content":")" + run + R"("}]})";
+        OaiRequest r;
+        ApiError e;
+        REQUIRE_EQ(parse_chat_request(body, d, f.limits(), &r, &e), RAD_OK);
+        REQUIRE_EQ(r.prompts.size(), 1u);
+        CHECK_EQ(probe.cache_stats().hits, uint64_t(0));
+        CHECK_EQ(probe.cache_stats().misses, uint64_t(special ? 1 : 2));
+        auto ids = bridge.encode("<user>" + run + "<assistant>", false, true);
+        if (!written_bos) ids.insert(ids.begin(), bridge.bos());
+        CHECK(r.prompts[0].tokens == ids);
+        CHECK_EQ(r.prompts[0].history_end, int64_t(run.size() + (written_bos ? 1 : 2)));
+    }
 }
 
 /* A chat prompt names where its rendered history ends (Request::history_end): before the

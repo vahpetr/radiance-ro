@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to check special-token offsets and safe prefix reuse. */
 /* tokenizer_test.cpp -- the encoder against its reference, and the parts under it.
  *
  * The reference is tools/tokref: an encoder built on llama.cpp's structural splitters, std::regex
@@ -36,6 +37,13 @@
 
 using namespace rad;
 using namespace tokfix;
+
+/* Exercise both sides of the special-token offset limit without reserving 4 GiB. */
+static_assert(Tokenizer::fits_special_offsets(UINT32_MAX));
+#if SIZE_MAX > UINT32_MAX
+static_assert(!Tokenizer::fits_special_offsets(size_t(UINT32_MAX) + 1));
+static_assert(!Tokenizer::fits_special_offsets(SIZE_MAX));
+#endif
 
 namespace {
 
@@ -1695,6 +1703,48 @@ TEST(encode_no_special_spans_blocks_control_tokens_in_input_without_breaking_mer
     std::vector<int32_t> merged;
     CHECK_OK(t.encode_no_special_spans("ab", merged, false, { { 1, 2 } }));
     CHECK(merged == (std::vector<int32_t>{ id_ab }));
+
+    /* Every reported cut must agree with the independently encoded prefix. The boundary
+     * before the final assistant marker is safe even with protected control spellings. */
+    for (size_t cut = 0; cut <= full.size(); ++cut) {
+        size_t mark = SIZE_MAX;
+        std::vector<int32_t> actual;
+        CHECK_OK(t.encode_chat(full, actual, spans, cut, mark));
+        CHECK(actual == ids);
+        if (cut == full.rfind("<|im_start|>")) CHECK(mark != 0);
+        if (!mark) continue;
+        REQUIRE(mark < ids.size());
+        std::vector<std::pair<size_t, size_t>> clipped;
+        for (auto [a, b] : spans) if (a < cut) clipped.emplace_back(a, std::min(b, cut));
+        std::vector<int32_t> prefix;
+        CHECK_OK(t.encode_no_special_spans(full.substr(0, cut), prefix, false, clipped));
+        CHECK(prefix == std::vector<int32_t>(ids.begin(), ids.begin() + mark));
+    }
+    size_t mark = SIZE_MAX;
+    std::vector<int32_t> actual;
+    CHECK_OK(t.encode_chat("ab", actual, { { 1, 2 } }, 1, mark));
+    CHECK(actual == merged);
+    CHECK_EQ(mark, size_t(0));
+}
+
+TEST(a_losing_special_across_the_chat_cut_still_forces_verification) {
+    VocabBuild b;
+    b.tokens = { "a", "b", "c", "d", "ab", "bcd" };
+    b.types = { RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL,
+                RAD_TT_CONTROL, RAD_TT_CONTROL };
+    auto v = load(std::move(b));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    using Spans = std::vector<std::pair<size_t, size_t>>;
+    for (const Spans& spans : { Spans{}, Spans{{0, 1}}, Spans{{0, 1}, {0, 1}} }) {
+        /* "bcd" wins. Only one valid protected span removes "ab" and proves this cut. */
+        size_t mark = SIZE_MAX;
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode_chat("abcd", ids, spans, 1, mark));
+        CHECK(ids == (std::vector<int32_t>{ 0, 5 }));
+        CHECK_EQ(mark, size_t(spans.size() == 1));
+    }
 }
 
 TEST(unigram_and_wordpiece_do_not_emit_control_or_byte_tokens_when_parse_special_false) {

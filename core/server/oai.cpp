@@ -1,4 +1,7 @@
+/* Modified in vahpetr/radiance-ro to reject invalid chat encodings and reuse safe chat prefixes. */
 #include "oai_priv.h"
+#include "chat_history.h"
+#include "text/tokenizer.h"
 #include "documents.h"
 #include "http.h"
 #include "json_partial.h"
@@ -2736,6 +2739,10 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
         *err = err_bad("messages", "the chat template rendered an empty prompt");
         return RAD_E_INVAL;
     }
+    if (!Tokenizer::fits_special_offsets(render.prompt.size())) {
+        *err = err_bad("messages", "the rendered prompt exceeds the tokenizer byte range");
+        return RAD_E_INVAL;
+    }
 
     /* A requested constraint that came back without a grammar is refused, not served
      * unconstrained. */
@@ -2779,11 +2786,22 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
     const std::string& rendered = render.prompt;
 
     PromptInput p;
+    size_t history_tokens = 0;
     if (media.empty()) {
         /* add_special is false: the template renders the model's special tokens; BOS is placed
          * below. Control tokens inside caller-supplied message/tool spans are tokenised as
          * ordinary text so user content cannot inject control tokens. */
-        p.tokens = d.tok->encode_no_special_spans(rendered, false, render.input_spans);
+        // Reuse only a proven prefix of this exact
+        // encoding. Adapters without the capability keep the original check.
+        const auto& gen = render.generation_prompt;
+        const auto* native = dynamic_cast<const IHistoryTokenizer*>(d.tok);
+        if (native && opt.add_generation_prompt && !gen.empty() &&
+            gen.size() < rendered.size() && rendered.ends_with(gen)) {
+            p.tokens = native->encode_chat(rendered, render.input_spans,
+                                           rendered.size() - gen.size(), history_tokens);
+        } else {
+            p.tokens = d.tok->encode_no_special_spans(rendered, false, render.input_spans);
+        }
         p.text = rendered;
     } else {
         MediaOpts mo;
@@ -2792,6 +2810,11 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
         mo.image_size = out->image_size;
         RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err, &render.input_spans));
     }
+    /* An encoding failure must not turn into a valid BOS-only request. */
+    if (p.tokens.empty()) {
+        *err = err_bad("messages", "the rendered prompt tokenised to nothing");
+        return RAD_E_INVAL;
+    }
     /* A tokenizer that states add_bos gets exactly one BOS in front. The render drops a BOS the
      * template writes when add_bos is set (ChatTemplate, as llama.cpp's chat does, which leaves it
      * to the tokenizer), and some templates never write one, so it is added here unless the
@@ -2799,7 +2822,7 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
     int64_t lead = 0;
     {
         const ITokenizer::VocabInfo vi = d.tok->vocab_info();
-        if (vi.add_bos && vi.bos >= 0 && (p.tokens.empty() || p.tokens.front() != vi.bos)) {
+        if (vi.add_bos && vi.bos >= 0 && p.tokens.front() != vi.bos) {
             p.tokens.insert(p.tokens.begin(), vi.bos);
             lead = 1;
             if (p.media) {
@@ -2808,18 +2831,16 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
             }
         }
     }
-    if (p.tokens.empty()) {
-        *err = err_bad("messages", "the rendered prompt tokenised to nothing");
-        return RAD_E_INVAL;
-    }
     /* The next turn of this conversation renders the same history and replaces the generation
      * prompt with the reply, so the two prompts part where the history ends; a template that puts
      * a block before the assistant prefix (a reasoning effort, which may change every turn) moves
      * that point further from the prompt's end. The scheduler snapshots the linear state there
      * (Request::history_end). A media prompt's tokens are not its text's, so it is left out. */
     if (media.empty() && opt.add_generation_prompt) {
-        p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead,
-                                         &render.input_spans);
+        p.history_end = history_tokens && history_tokens < p.tokens.size() - lead
+            ? lead + (int64_t)history_tokens
+            : chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead,
+                               &render.input_spans);
         RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
     }

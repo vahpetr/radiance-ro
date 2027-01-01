@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to pass safe chat prefixes through the tokenizer bridge. */
 /* core/server/bridges.h -- bind the real components onto the server's interfaces.
  *
  * iface.h knows nothing about core/sched or core/text, so the HTTP layer can be built and tested
@@ -13,6 +14,7 @@
  */
 #pragma once
 #include "iface.h"
+#include "chat_history.h"
 #include "mem/kvtier.h"
 #include "mm/align.h"
 #include "text/tokenizer.h"
@@ -345,7 +347,7 @@ private:
     Detokenizer d_;
 };
 
-class TokenizerBridge final : public ITokenizer {
+class TokenizerBridge final : public ITokenizer, public IHistoryTokenizer {
 public:
     explicit TokenizerBridge(std::shared_ptr<const Vocab> v) : vocab_(std::move(v)) {
         tok_.init(vocab_);
@@ -382,6 +384,19 @@ public:
         if (st < 0) {
             RAD_WARN("server: tokenise failed: %s", rad_strerror(st));
             out.clear();
+        }
+        return out;
+    }
+
+    std::vector<int32_t> encode_chat(
+        const std::string& text, const std::vector<std::pair<size_t, size_t>>& spans,
+        size_t history_bytes, size_t& history_tokens) const override {
+        std::vector<int32_t> out;
+        const int st = tok_.encode_chat(text, out, spans, history_bytes, history_tokens);
+        if (st < 0) {
+            RAD_WARN("server: tokenise failed: %s", rad_strerror(st));
+            out.clear();
+            history_tokens = 0;
         }
         return out;
     }

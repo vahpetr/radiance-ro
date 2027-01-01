@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to check special-token offsets and report safe chat prefixes. */
 #include "text/tokenizer.h"
 #include "text/tokenizer_bpe.h"
 #include "text/tokenizer_util.h"
@@ -239,7 +240,8 @@ public:
     }
 
     void split(std::string_view text, bool parse_special, std::vector<SpecialFrag>& out,
-               const std::vector<std::pair<size_t, size_t>>* no_special = nullptr) const {
+               const std::vector<std::pair<size_t, size_t>>* no_special = nullptr,
+               size_t* history_bytes = nullptr) const {
         out.clear();
         const uint8_t* s = (const uint8_t*)text.data();
         const size_t n = text.size();
@@ -278,6 +280,10 @@ public:
                     const size_t start = i + 1 - tk.len;
                     if (no_special && tk.control && overlaps_any(start, i + 1, *no_special))
                         continue;
+                    // Check all eligible occurrences,
+                    // even ones that later lose to a higher-priority match.
+                    if (history_bytes && start < *history_bytes && *history_bytes < i + 1)
+                        *history_bytes = 0;
                     occ.push_back({ prio, (uint32_t)start });
                 }
             }
@@ -1834,6 +1840,7 @@ int encode_segment(const Vocab& v, const TokEncoder& e, std::string_view seg,
     p.buf.assign(seg.data(), seg.size());
     for (const TokEncoder::Step& st : e.norm) apply_norm(p.buf, st);
     if (!e.has_nspecials) return encode_normalized(v, e, out, sc, words, at_start);
+    if (!Tokenizer::fits_special_offsets(p.buf.size())) return RAD_E_INVAL;
 
     const std::string norm = p.buf;
     std::vector<SpecialFrag> frags;
@@ -1949,12 +1956,14 @@ int Tokenizer::init(std::shared_ptr<const Vocab> v) {
 
 static int encode_impl(const Vocab& v, const TokEncoder& e, bool use_cache, std::string_view text,
                        std::vector<int32_t>& out, bool add_special, bool parse_special,
-                       const std::vector<std::pair<size_t, size_t>>* no_special) {
+                       const std::vector<std::pair<size_t, size_t>>* no_special,
+                       size_t history_bytes = 0, size_t* history_tokens = nullptr) {
+    if (!Tokenizer::fits_special_offsets(text.size())) return RAD_E_INVAL;
     /* Cut the text into (raw, token, raw, ...) around special tokens before any other step, so
      * the pre-tokeniser never splits one. With parse_special off, or inside a no_special span,
      * control tokens are ordinary text (see encode() in tokenizer.h). */
     std::vector<SpecialFrag> frags;
-    e.specials.split(text, parse_special, frags, no_special);
+    e.specials.split(text, parse_special, frags, no_special, history_tokens ? &history_bytes : nullptr);
 
     /* No second BOS when the text already opens with one (a client-rendered chat template); a
      * doubled BOS is a sequence the model never saw in training. */
@@ -1971,6 +1980,11 @@ static int encode_impl(const Vocab& v, const TokEncoder& e, bool use_cache, std:
     EncodeScratch sc;
     WordCache words;
     for (const SpecialFrag& f : frags) {
+        // No candidate reaches across the cut, so earlier special matches
+        // cannot change when the suffix is dropped. A raw fragment is also
+        // indivisible here: its normalisation, merges and cache are local.
+        if (history_tokens && f.off == history_bytes && history_bytes != 0)
+            *history_tokens = out.size();
         if (f.id >= 0) { out.push_back(f.id); continue; }
         if (f.len == 0) continue;
         const std::string_view seg = text.substr(f.off, f.len);
@@ -2009,6 +2023,27 @@ int Tokenizer::encode_no_special_spans(
     if (!v_ || !v_->ready()) return RAD_E_STATE;
     return encode_impl(*v_, *v_->enc_, use_cache_, text, out, add_special, /*parse_special=*/true,
                        no_special_spans.empty() ? nullptr : &no_special_spans);
+}
+
+int Tokenizer::encode_chat(std::string_view text, std::vector<int32_t>& out,
+                           const std::vector<std::pair<size_t, size_t>>& spans,
+                           size_t history_bytes, size_t& history_tokens) const {
+    history_tokens = 0;
+    if (!v_ || !v_->ready()) return RAD_E_STATE;
+    if (!out.empty() || history_bytes >= text.size())
+        history_bytes = 0;
+    // Clipping sorted spans at the cut preserves every overlap in earlier
+    // fragments. Do not rely on that property for malformed ranges.
+    size_t last = 0;
+    for (auto [b, e] : spans) {
+        if (b < last || b >= e || e > text.size()) history_bytes = 0;
+        last = e;
+    }
+    size_t count = 0;
+    const int st = encode_impl(*v_, *v_->enc_, use_cache_, text, out, false, true,
+                               spans.empty() ? nullptr : &spans, history_bytes, &count);
+    if (st == RAD_OK && count < out.size()) history_tokens = count;
+    return st;
 }
 
 Tokenizer::CacheStats Tokenizer::cache_stats() const {
