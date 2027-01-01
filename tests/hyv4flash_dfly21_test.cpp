@@ -1,3 +1,4 @@
+// Modified in vahpetr/radiance-ro to check the Hy4.1 T2 correction names and encodings.
 /* hyv4flash_dfly21_test.cpp -- declared graph and query pass checks for Hy4.1-flash DFly2.1
  * (fuse012, sample_from_anchor, dfly_rms_norm_eps, logit_correction with slot_scale, coupled
  * proposals, short block, IQ8R linears, and config refusals) alongside legacy DFly2 compatibility.
@@ -148,7 +149,114 @@ void add_dfly21_iq8r_encs(RadBuilder& b) {
     b.encs.push_back({ ".", bf });
 }
 
+// Only the dimensions and seven correction tensors of the T2 file are needed here.
+MetaKV t2_meta() {
+    MetaKV mk = make_hy4_meta(true);
+    mk.m.n_embd = 3072;
+    mk.m.n_vocab = 120832;
+    mk.set("dfly_logit_correction_intermediate_size", "3072");
+    return mk;
+}
+
+void add_t2_lc(RadBuilder& b, const std::string& prefix) {
+    RadEncoding w8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(w8.transform, "fwht128");
+    auto add = [&](const char* tail, std::vector<int64_t> shape, bool rotated = false) {
+        b.encs.push_back({prefix + tail, rotated ? w8 : make_bf16_enc()});
+        b.shapes[prefix + tail] = shape;
+    };
+    add("embed_norm.weight", {3072});
+    add("hidden_norm.weight", {3072});
+    add("gate.weight", {3072, 6144}, true);
+    add("up.weight", {3072, 6144}, true);
+    add("down.weight", {128, 3072});
+    add("out.weight", {120832, 128});
+    add("slot_scale", {7});
+}
+
 }  /* namespace */
+
+TEST(dfly21_t2_uses_one_name_family_through_the_query) {
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+        for (int depth : {3, 7}) for (bool canonical : {false, true}) {
+            MetaKV mk = t2_meta();
+            RadBuilder b{};
+            b.kv_block = 4;
+            add_bf16_experts(b);
+            add_t2_lc(b, "dfly.lc_");
+            if (canonical) add_t2_lc(b, "dfly.logit_correct_");
+            RadBuildCtx ctx = spec_ctx(rank, world, depth);
+            REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+            REQUIRE_EQ(b.drafter_name, std::string("dfly2.1"));
+            CHECK_EQ(b.drafter.depth, depth);
+            const std::string prefix = canonical ? "dfly.logit_correct_" : "dfly.lc_";
+            const std::string other = canonical ? "dfly.lc_" : "dfly.logit_correct_";
+            for (const char* tail : {"embed_norm.weight", "hidden_norm.weight", "gate.weight",
+                                     "up.weight", "down.weight", "out.weight", "slot_scale"}) {
+                CHECK(rad_fake::find_map(b, prefix + tail));
+                CHECK(!rad_fake::find_map(b, other + tail));
+                CHECK(find_w(b, prefix + tail));
+                CHECK(!find_w(b, other + tail));
+            }
+            for (const char* stem : {"gate", "up"}) {
+                const RecWeight* w = find_w(b, prefix + stem + ".weight");
+                CHECK(w && w->d.dtype == RAD_I8 && w->d.shape[0] == 3072 / world);
+                CHECK(find_w(b, prefix + stem + ".scale"));
+            }
+            auto q = query_pass(b, 2, depth, depth);
+            std::vector<int32_t> anchors = {0, 1};
+            q->b.anchor_rows = anchors.data();
+            auto v = run_passes(b, hyv4flash::step, {q.get()}, rank, world);
+            CHECK_PASSES(b, v);
+            CHECK_EQ(count_issued(issued_ops(b, *v[0]), "row_topk"), depth);
+        }
+    }
+}
+
+TEST(dfly21_t2_refuses_incomplete_mixed_and_malformed_corrections) {
+    auto reject = [](auto damage) {
+        MetaKV mk = t2_meta();
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_t2_lc(b, "dfly.lc_");
+        damage(b, mk);
+        add_bf16_experts(b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 3);
+        CHECK_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_E_FORMAT);
+        CHECK(!rad_fake::find_map(b, "dfly.lc_embed_norm.weight"));
+    };
+    reject([](RadBuilder& b, MetaKV&) { b.encs.pop_back(); });
+    reject([](RadBuilder& b, MetaKV&) { b.encs.back().first = "dfly.logit_correct_slot_scale"; });
+    reject([](RadBuilder& b, MetaKV&) { b.shapes["dfly.lc_down.weight"] = {3072, 128}; });
+    reject([](RadBuilder& b, MetaKV&) { b.shapes["dfly.lc_slot_scale"] = {7, 1}; });
+    reject([](RadBuilder& b, MetaKV&) { rad_enc_copy_str(b.encs[2].second.transform, ""); });
+    reject([](RadBuilder&, MetaKV& mk) {
+        mk.set("dfly_mtp_fusion", "anchor").set("dfly_use_mtp_fuse012", "0");
+    });
+}
+
+TEST(dfly21_canonical_six_and_convert_ignore_unrelated_lc_entries) {
+    for (bool convert : {false, true}) {
+        MetaKV mk = t2_meta();
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        add_t2_lc(b, "dfly.lc_");
+        if (convert) {
+            b.encs_after_map = true;
+        } else {
+            mk.set("dfly_logit_correction_num_slots", "0");
+            add_t2_lc(b, "dfly.logit_correct_");
+            b.encs.pop_back();  // Canonical six, no slot scale.
+            b.shapes["dfly.lc_gate.weight"] = {1};
+        }
+        RadBuildCtx ctx = spec_ctx(0, 1, 3);
+        REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK(find_w(b, "dfly.logit_correct_gate.weight"));
+        CHECK(!find_w(b, "dfly.lc_gate.weight"));
+        CHECK_EQ(find_w(b, "dfly.logit_correct_slot_scale") != nullptr, convert);
+    }
+}
 
 TEST(dfly21_manifest_and_forward_tp1_tp2) {
     for (int world : { 1, 2 }) {
