@@ -1,3 +1,4 @@
+// Modified in vahpetr/radiance-ro: centre short IQR dots before the FP32 fold and test it on host.
 // moe_gemm_q over routed experts stored as IQR weights (r4d_iqr.h): every expert's codes in VRAM at
 // their own width, decoded where they are read.
 //
@@ -34,6 +35,7 @@
 // form for a feed-forward weight: the fold is the block's factor times the activation's scale, one
 // fma a slot, and a row's scale meets its sum once at the store.
 
+#ifndef HALO_IQR_DOT_HOST_TEST
 #include "halo.h"
 #include "halo_args.h"
 #include "halo_chain.h"
@@ -133,6 +135,8 @@ __device__ __forceinline__ T* uniform(T* p) {
     return (T*)(hi << 32 | lo);
 }
 
+#endif
+
 /* A run of NR rows, NR at most kDotRows, without the WMMA tile: lane l holds columns 4l .. 4l + 3
  * of each unit, and a value's masked hash dotted with its column's activation byte, repeated in
  * each byte, sums the hash's bytes and multiplies in one instruction (the GEMV of
@@ -220,6 +224,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     for (uint32_t m = NR; m < kDotRows; ++m) v[m] = 0.0f;
 }
 
+#ifndef HALO_IQR_DOT_HOST_TEST
 /* KW waves across a tile's K, RTB tiles a block: a wide-K projection (gate_up) takes four waves a
  * tile, a narrow one (down, two or three 128-K blocks a rank) one wave a tile and four tiles a
  * block. MAP: the run-map grid, whose block serves NT token tiles of its run. */
@@ -937,3 +942,4 @@ extern "C" int halo_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s) {
     return moe_iqr_launch(a, s, 4);
 }
 extern "C" int64_t halo_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_iqr_scratch(a); }
+#endif
