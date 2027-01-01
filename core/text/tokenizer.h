@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to check special-token offsets. */
 /* tokenizer.h -- the tokeniser, driven by the step chain baked into the .rad.
  *
  * spec §12. llama.cpp identifies a pre-tokeniser at runtime by hashing tokenizer.json against a
@@ -191,6 +192,10 @@ public:
     int encode_no_special_spans(std::string_view text, std::vector<int32_t>& out,
                                 bool add_special,
                                 const std::vector<std::pair<size_t, size_t>>& no_special_spans) const;
+
+    // SpecialFrag stores byte offsets and lengths as
+    // uint32_t. Check before splitting either raw or normalised text.
+    static constexpr bool fits_special_offsets(size_t bytes) { return bytes <= UINT32_MAX; }
 
     /* Non-streaming detokenise, for tests, logging and the /v1/completions echo path. The server
      * streams through Detokenizer. */

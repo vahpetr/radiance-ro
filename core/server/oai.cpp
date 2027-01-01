@@ -1,4 +1,6 @@
+/* Modified in vahpetr/radiance-ro to reject invalid chat encodings. */
 #include "oai_priv.h"
+#include "text/tokenizer.h"
 #include "documents.h"
 #include "http.h"
 #include "json_partial.h"
@@ -2737,6 +2739,11 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
         return RAD_E_INVAL;
     }
 
+    if (!Tokenizer::fits_special_offsets(render.prompt.size())) {
+        *err = err_bad("messages", "the rendered prompt exceeds the tokenizer byte range");
+        return RAD_E_INVAL;
+    }
+
     /* A requested constraint that came back without a grammar is refused, not served
      * unconstrained. */
     if (render.grammar.empty() && !(opt.grammar.empty() && opt.json_schema.empty())) {
@@ -2792,6 +2799,11 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
         mo.image_size = out->image_size;
         RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err, &render.input_spans));
     }
+    /* An encoding failure must not turn into a valid BOS-only request. */
+    if (p.tokens.empty()) {
+        *err = err_bad("messages", "the rendered prompt tokenised to nothing");
+        return RAD_E_INVAL;
+    }
     /* A tokenizer that states add_bos gets exactly one BOS in front. The render drops a BOS the
      * template writes when add_bos is set (ChatTemplate, as llama.cpp's chat does, which leaves it
      * to the tokenizer), and some templates never write one, so it is added here unless the
@@ -2799,7 +2811,7 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
     int64_t lead = 0;
     {
         const ITokenizer::VocabInfo vi = d.tok->vocab_info();
-        if (vi.add_bos && vi.bos >= 0 && (p.tokens.empty() || p.tokens.front() != vi.bos)) {
+        if (vi.add_bos && vi.bos >= 0 && p.tokens.front() != vi.bos) {
             p.tokens.insert(p.tokens.begin(), vi.bos);
             lead = 1;
             if (p.media) {
@@ -2807,10 +2819,6 @@ int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& li
                 p.media->layout();
             }
         }
-    }
-    if (p.tokens.empty()) {
-        *err = err_bad("messages", "the rendered prompt tokenised to nothing");
-        return RAD_E_INVAL;
     }
     /* The next turn of this conversation renders the same history and replaces the generation
      * prompt with the reply, so the two prompts part where the history ends; a template that puts

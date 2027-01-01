@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to check failed chat encodings before BOS insertion. */
 /* tests/server_test.cpp -- the HTTP layer, driven in process.
  *
  * Router::dispatch is the call the transport makes, so every handler runs exactly as for a real
@@ -6560,6 +6561,21 @@ TEST(a_chat_prompt_gets_the_tokenizers_bos_once) {
     REQUIRE(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}]})", d, lim, &n,
                                &e) == RAD_OK);
     CHECK(n.prompts[0].tokens == text);
+}
+
+TEST(a_failed_chat_encoding_is_not_a_bos_only_prompt) {
+    struct Empty : FakeTokenizer {
+        std::vector<int32_t> encode(const std::string&, bool, bool) const override { return {}; }
+    } tok;
+    tok.add_bos = true;
+    Fixture f;
+    OaiDeps d = f.odeps();
+    d.tok = &tok;
+    OaiRequest r;
+    ApiError e;
+    CHECK_EQ(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}]})",
+                                d, f.limits(), &r, &e), RAD_E_INVAL);
+    CHECK(r.prompts.empty());
 }
 
 /* A chat prompt names where its rendered history ends (Request::history_end): before the

@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to check the special-token offset limit. */
 /* tokenizer_test.cpp -- the encoder against its reference, and the parts under it.
  *
  * The reference is tools/tokref: an encoder built on llama.cpp's structural splitters, std::regex
@@ -36,6 +37,13 @@
 
 using namespace rad;
 using namespace tokfix;
+
+/* Exercise both sides of the special-token offset limit without reserving 4 GiB. */
+static_assert(Tokenizer::fits_special_offsets(UINT32_MAX));
+#if SIZE_MAX > UINT32_MAX
+static_assert(!Tokenizer::fits_special_offsets(size_t(UINT32_MAX) + 1));
+static_assert(!Tokenizer::fits_special_offsets(SIZE_MAX));
+#endif
 
 namespace {
 

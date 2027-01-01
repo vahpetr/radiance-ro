@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to check special-token offsets. */
 #include "text/tokenizer.h"
 #include "text/tokenizer_bpe.h"
 #include "text/tokenizer_util.h"
@@ -1834,6 +1835,7 @@ int encode_segment(const Vocab& v, const TokEncoder& e, std::string_view seg,
     p.buf.assign(seg.data(), seg.size());
     for (const TokEncoder::Step& st : e.norm) apply_norm(p.buf, st);
     if (!e.has_nspecials) return encode_normalized(v, e, out, sc, words, at_start);
+    if (!Tokenizer::fits_special_offsets(p.buf.size())) return RAD_E_INVAL;
 
     const std::string norm = p.buf;
     std::vector<SpecialFrag> frags;
@@ -1950,6 +1952,7 @@ int Tokenizer::init(std::shared_ptr<const Vocab> v) {
 static int encode_impl(const Vocab& v, const TokEncoder& e, bool use_cache, std::string_view text,
                        std::vector<int32_t>& out, bool add_special, bool parse_special,
                        const std::vector<std::pair<size_t, size_t>>* no_special) {
+    if (!Tokenizer::fits_special_offsets(text.size())) return RAD_E_INVAL;
     /* Cut the text into (raw, token, raw, ...) around special tokens before any other step, so
      * the pre-tokeniser never splits one. With parse_special off, or inside a no_special span,
      * control tokens are ordinary text (see encode() in tokenizer.h). */
