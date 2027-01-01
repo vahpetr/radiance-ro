@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to compact large flat integer arrays during bounded JSON parsing. */
 /* util/json.cpp -- rad::Json's text half: yyjson reads, this walks and writes.
  *
  * Parse converts yyjson's tree value for value (see util/json.h for the model being kept).
@@ -104,6 +105,7 @@ Json yy_convert(yyjson_val* root, int64_t budget, int max_depth, bool* over, boo
     struct Frame {
         yyjson_val* v;
         int depth;
+        bool integers = false;
     };
     std::vector<Frame> order;
     std::vector<Frame> stack;
@@ -130,6 +132,21 @@ Json yy_convert(yyjson_val* root, int64_t budget, int max_depth, bool* over, boo
         if (t == YYJSON_TYPE_ARR) {
             size_t idx, max;
             yyjson_val* el;
+            // One frame for a flat integer
+            // array. Only take this path if all its children already fit
+            // both limits. Otherwise keep the original first-error order.
+            const size_t count = yyjson_arr_size(f.v);
+            if (count >= 256 && f.depth < max_depth && seen <= budget &&
+                count <= (uint64_t)(budget - seen)) {
+                yyjson_arr_foreach(f.v, idx, max, el) {
+                    if (!yyjson_is_int(el)) break;
+                }
+                if (idx == count) {
+                    seen += (int64_t)count;
+                    order.back().integers = true;
+                    continue;
+                }
+            }
             yyjson_arr_foreach(f.v, idx, max, el)
                 if (!push(el, f.depth + 1)) return Json(Json::value_t::discarded);
         } else if (t == YYJSON_TYPE_OBJ) {
@@ -156,6 +173,18 @@ Json yy_convert(yyjson_val* root, int64_t budget, int max_depth, bool* over, boo
             continue;
         }
         const size_t k = t == YYJSON_TYPE_ARR ? yyjson_arr_size(v) : yyjson_obj_size(v);
+        if (order[i].integers) {
+            // Discovery charged all k integers and their array. Keep their
+            // signedness, order and the second pass's value count as well.
+            Json::array_t a;
+            a.reserve(k);
+            size_t idx, max;
+            yyjson_val* el;
+            yyjson_arr_foreach(v, idx, max, el) a.push_back(yy_scalar(el));
+            n += (int64_t)k + 1;
+            st.emplace_back(std::move(a));
+            continue;
+        }
         /* Children sit on the stack in document order. */
         const size_t base = st.size() - k;
         Json d;

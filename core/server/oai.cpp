@@ -13,6 +13,7 @@
 #include "util/rowpool.h"
 #include "util/simd.h"
 
+/* Modified in vahpetr/radiance-ro to keep prompt decoding only where the caller needs text. */
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -2889,8 +2890,8 @@ int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError
     return parse_sampling(b, lim, &r, err);
 }
 
-int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
-                                  OaiRequest* out, ApiError* err, bool native) {
+static int completion_from_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
+                                OaiRequest* out, ApiError* err, bool native, bool serving) {
     RAD_TRY(vet_keys(b, Endpoint::Completion, err, native));
     if (!read_return_tokens(b, native, out, err)) return RAD_E_INVAL;
 
@@ -2954,7 +2955,9 @@ int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimi
     auto push_ids = [&](const json& arr) -> int {
         PromptInput p;
         RAD_TRY(token_ids(arr, "prompt", &p.tokens, err));
-        p.text = d.tok->decode(p.tokens);
+        // Both OpenAI reply paths use text only for
+        // echo. Keep the public parser, native results and errors intact.
+        if (!serving || native || out->echo) p.text = d.tok->decode(p.tokens);
         out->prompts.push_back(std::move(p));
         return RAD_OK;
     };
@@ -3028,6 +3031,18 @@ int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimi
     }
     RAD_TRY(clamp_max_tokens(longest, lim, "prompt", out, err));
     return RAD_OK;
+}
+
+int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
+                                  OaiRequest* out, ApiError* err, bool native) {
+    return completion_from_json(b, d, lim, out, err, native, /*serving=*/false);
+}
+
+int parse_served_completion(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                            OaiRequest* out, ApiError* err) {
+    json b;
+    RAD_TRY(parse_request_object(body, lim, &b, err));
+    return completion_from_json(b, d, lim, out, err, /*native=*/false, /*serving=*/true);
 }
 
 int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,

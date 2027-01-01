@@ -1,3 +1,4 @@
+/* Modified in vahpetr/radiance-ro to skip unused OpenAI ID prompt decoding. */
 #include "server.h"
 #include "oai_priv.h"
 #include "request_scope.h"
@@ -2159,7 +2160,7 @@ HttpResponse Server::handle_completion(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
     OaiRequest r;
     ApiError err;
-    if (parse_completion_request(req.body, odeps_, lim_, &r, &err) < 0)
+    if (parse_served_completion(req.body, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
     return serve(req, r);
 }
