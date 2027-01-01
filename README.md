@@ -1,4 +1,18 @@
-# radiance
+# Radiance
+
+**[vahpetr/radiance-ro](https://github.com/vahpetr/radiance-ro) is an independent community fork.**
+Deadcode and the [Radiance contributors](NOTICE) wrote the upstream inference server for AMD GPUs.
+We have preserved their Git history and tags through [v2.14.0](https://github.com/vahpetr/radiance-ro/tree/9de96b5faed138c869a36611e8f269d229454c4c).
+We review patches against `main` and have updated this README to document them.
+
+On 24 December 2026, [users reported difficulty accessing Codeberg](https://www.reddit.com/r/ROCm/comments/1ysq9bq/radiance_repo_taken_down/).
+The project's [read-only copy](https://git.stilldeadco.de/radiance/radiance-ro) of
+[the original repository](https://codeberg.org/StillDeadcode/radiance) records a manual update on
+28 December to [`9de96b5f`](https://git.stilldeadco.de/radiance/radiance-ro/commit/9de96b5faed138c869a36611e8f269d229454c4c).
+The read-only copy has issues and pull requests disabled. We opened this GitHub fork so users can report
+problems, review patches and test them together. The `-ro` suffix reflects that source.
+
+[Build this fork](#build-from-source) · [Changes and tests](#changes-and-tests) · [Contribute](#contribute)
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
@@ -14,11 +28,14 @@ Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completio
 - **Shared GPU fallback**: `libgeneric` supplies hardware-neutral HIP kernels behind every GPU kernel library.
 - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
 
-Support development on [Patreon](https://patreon.com/StillDeadCode). Release notes and changelogs are published at [radiance.stilldeadco.de/changelog](https://radiance.stilldeadco.de/changelog/).
+Upstream links — [support Deadcode on Patreon](https://patreon.com/StillDeadCode) and [upstream changelog](https://radiance.stilldeadco.de/changelog/).
 
 ---
 
 ## Quick Start (Docker)
+
+These commands use the upstream image. For this fork's changes, [build from source](#build-from-source)
+or [build an image from your checkout](docs/DOCKER.md#build-the-image) and set `RADIANCE_IMAGE` in Compose to its tag.
 
 The host needs Docker and an `amdgpu` kernel driver supporting ROCm 10.1 (no host ROCm install required). Enable **Above 4G Decoding** and **Resizable BAR** in firmware for full performance.
 
@@ -26,7 +43,7 @@ The [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance) 
 
 ```sh
 docker pull stilldeadcode/radiance
-git clone https://codeberg.org/StillDeadcode/radiance.git
+git clone --branch v2.14.0 https://github.com/vahpetr/radiance-ro.git radiance
 cp -r radiance/deploy ~/radiance-deploy && cd ~/radiance-deploy/compose
 cp .env.example .env && chmod 600 .env
 ```
@@ -55,14 +72,19 @@ curl -s localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
 
 ## Build from Source
 
-Requires Linux, git, CMake 3.21+ (3.25+ for the `ctest --preset` commands [below](#test)), Ninja, and C++20 (tested with the `clang` shipped in ROCm 10.1; ROCm 7.2 is also supported; set `ROCM_PATH` if not `/opt/rocm`).
+Requires Linux, git, CMake 3.24+ (3.25+ for the `ctest --preset` commands [below](#test)), Ninja and a C++20 compiler.
+For GPU builds, upstream supports ROCm 10.1 and 7.2. Set `ROCM_PATH` if installed outside `/opt/rocm`.
 
 ```sh
-git clone https://codeberg.org/StillDeadcode/radiance.git && cd radiance
-./build.sh                                                 # build for attached GPUs + fast tests
-./build.sh --no-hip                                        # host CPU backend only
-cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific targets
+git clone https://github.com/vahpetr/radiance-ro.git radiance && cd radiance
+./build.sh  # build for attached GPUs and run fast tests
 ```
+
+Alternatively use `./build.sh --no-hip -b build-cpu` for the CPU backend.
+To target Strix Halo explicitly, use
+`CMAKE_ARGS='-DRAD_WITH_HIP=ON -DRAD_GPU_TARGETS=gfx1151' ./build.sh -b build-gfx1151`.
+When using a custom build directory, substitute its name for `build` in the paths below
+and pass it to CTest, e.g. `ctest --test-dir build-gfx1151 -L '^fast$' --output-on-failure`.
 
 > **Kernel speed:** with ROCm 10.1's stock compiler (LLVM 24) a source build compiles its device kernels with VOPD pairing off, so they can run slower than the Docker image's. See the [ROCm 10.1 note](docs/GUIDE.md#from-source) before comparing timings.
 
@@ -161,6 +183,69 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 
 ---
 
+## Changes and tests
+
+* [#1](https://github.com/vahpetr/radiance-ro/pull/1) corrects the
+  [short IQR dot product](libhalo/halo_moe_iqr.hip) for one or two routed rows on RDNA 3.5.
+  The kernel now centres each integer dot before applying its FP32 scale. The previous
+  offset could leave a nonzero result even when every dot was zero.
+  In a paired gfx1151 check of Qwen4 35B A3B IQ4R, block 0, expert 23, BF16 mismatches
+  against a rounded FP64 reference fell from 742 to 0 with MTP2 and from 119 to 0
+  without speculation. Each check covered 1,024 gate/up outputs on fixed quantised
+  operands. These figures measure arithmetic on two captured rows. End-to-end speed
+  and answer quality require separate tests.
+* [#2](https://github.com/vahpetr/radiance-ro/pull/2) adds a
+  [CPU regression test](tests/halo_moe_iqr_host.cpp) for the same `dot_run` function.
+  It emulates the device intrinsics and checks individual lanes before reduction.
+  For dots whose exact sum is zero, the original fold produced residuals of +0.5, −0.0625 and
+  +0.0625. The corrected fold returned zero in all three cases.
+* [#3](https://github.com/vahpetr/radiance-ro/pull/3) rejects chat encodings that are
+  empty or exceed the tokenizer's byte range. When a complete token fragment marks
+  the end of the history and no eligible special token crosses it, the parser can read
+  the boundary directly from the first pass. Uncertain cuts keep the separate check.
+  All 4,072 offline comparisons across six RAD1 vocabularies matched on token IDs and
+  history boundaries, including repeated edge cases. At over a million tokens, median
+  CPU parser time for a tool follow-up fell from 10.49 to 9.16 ms on Flash-Next and from
+  12.24 to 10.92 ms on Qwen4 (six pairs each). Short inputs showed mixed results.
+  These times exclude inference and HTTP.
+* [#4](https://github.com/vahpetr/radiance-ro/pull/4) recognises the seven `dfly.lc_*`
+  correction weights in Hy4.1 Flash T2 files. A complete `dfly.logit_correct_*` set
+  takes precedence. The [DFly2.1 tests](tests/hyv4flash_dfly21_test.cpp) check names,
+  shapes, encodings and query construction for three and seven proposals on one or
+  two simulated ranks. The tests reject incomplete or incompatible alternative sets.
+* [#5](https://github.com/vahpetr/radiance-ro/pull/5) reduces CPU work for numeric
+  prompts on `/v1/completions`. The JSON reader handles long flat integer arrays
+  directly within its limits. The OpenAI handler skips converting token IDs back
+  to text when `echo` is off. Results matched in 16 API cases and 80 JSON boundary
+  cases. With 1,047,721 Flash-Next IDs, median time from dispatching a complete
+  request body to entering a test scheduler fell from 58.33 to 17.66 ms in six
+  alternating pairs. This separate in-process test excludes network and inference.
+
+Run the focused IQR and DFly checks from a fresh checkout without a GPU or model weights.
+
+```sh
+cmake -S . -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DRAD_WITH_HIP=OFF -DRAD_WITH_FFMPEG=OFF -DRAD_BUILD_TESTS=ON
+cmake --build build-cpu -j2 --target halo_moe_iqr_host hyv4flash_dfly21_test
+ctest --test-dir build-cpu --no-tests=error --output-on-failure \
+  -R '^(halo_moe_iqr_host|hyv4flash_dfly21_test)$'
+```
+
+For chat and tokenizer checks, [#3](https://github.com/vahpetr/radiance-ro/pull/3)
+lists the nine CPU suites and the one loopback test excluded in a restricted environment.
+Run the full suites where local sockets are available.
+
+## Contribute
+
+[Report a problem](https://github.com/vahpetr/radiance-ro/issues) or
+[send a pull request](https://github.com/vahpetr/radiance-ro/pulls) against `main`.
+For a bug, include the revision, hardware, software versions, a small reproducible input
+and the expected and actual behaviour. Remove credentials, private prompts and model data.
+For a fix, add a regression test and list the commands and results, including any skipped
+hardware checks. For performance claims, compare the same model, tokens, cache state
+and generation settings on the same hardware. See the [contributor guide](docs/IMPLEMENTATION.md)
+and keep attribution and change notices with the code.
+
 ## Documentation
 
 | Document | Contents |
@@ -171,7 +256,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
 | [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
 | [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) | Supported model plugins, geometry and per-family notes |
-| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 51) |
+| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins ([ABI 54](abi/rad_abi.h)) |
 | [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | Contributor guide, layout and build conventions |
 | [`docs/OPS.md`](docs/OPS.md) | Machine-checked op schema contract between arch plugins and kernel libraries |
 | [`docs/KERNELS.md`](docs/KERNELS.md) | Kernel libraries and running `rad-kbench` verification/benchmarks |
